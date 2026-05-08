@@ -1,0 +1,1 @@
+# SofaScore FastAPI Wrapper Application

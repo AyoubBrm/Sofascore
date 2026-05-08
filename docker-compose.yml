@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sofascore_db}
+      POSTGRES_USER: ${POSTGRES_USER:-sofascore_usr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5441:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sofascore_usr} -d ${POSTGRES_DB:-sofascore_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    environment:
+      - SOFASCORE_BASE_URL=${SOFASCORE_BASE_URL:-https://api.sofascore.com}
+      - HTTP_PROXY=${HTTP_PROXY:-}
+      - POSTGRES_DB=${POSTGRES_DB:-sofascore_db}
+      - POSTGRES_USER=${POSTGRES_USER:-sofascore_usr}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changeme}
+      - DEBUG=${DEBUG:-1}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  adminer:
+    image: adminer
+    restart: always
+    ports:
+      - "8081:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
