@@ -21,7 +21,7 @@ services:
     volumes:
       - .:/app
     ports:
-      - "8000:8000"
+      - "8010:8000"
     environment:
       - SOFASCORE_BASE_URL=${SOFASCORE_BASE_URL:-https://api.sofascore.com}
       - HTTP_PROXY=${HTTP_PROXY:-}
