@@ -132,17 +132,50 @@ def _clean_team(raw: dict | None) -> dict | None:
 
 
 def _clean_comment(raw: dict | None) -> dict | None:
-    """Inject image paths into the player object inside a comment, if present."""
+    """Format comment and inject image paths into the player object."""
     if not raw or not isinstance(raw, dict):
         return raw
+
     player = raw.get("player")
-    if player and isinstance(player, dict) and player.get("id"):
-        p_id = player["id"]
-        img = f"{IMG_BASE}/player/{p_id}/image"
-        proxy = f"{PROXY_BASE}?imagePath={img}"
-        player["imagePath"] = img
-        player["proxyImagePath"] = proxy
-    return raw
+    cleaned_player = None
+    if player and isinstance(player, dict):
+        p_id = player.get("id")
+        img = f"{IMG_BASE}/player/{p_id}/image" if p_id else None
+        proxy = f"{PROXY_BASE}?imagePath={img}" if img else None
+        
+        country = player.get("country")
+        proposed_market_value = player.get("proposedMarketValueRaw") or player.get("proposedMarketValue")
+        
+        cleaned_player = {
+            "id": p_id,
+            "name": player.get("name"),
+            "slug": player.get("slug"),
+            "imagePath": img,
+            "proxyImagePath": proxy,
+            "shortName": player.get("shortName"),
+            "position": player.get("position"),
+            "positionsDetailed": player.get("positionsDetailed"),
+            "jerseyNumber": player.get("jerseyNumber"),
+            "shirtNumber": player.get("shirtNumber"),
+            "height": player.get("height"),
+            "preferredFoot": player.get("preferredFoot"),
+            "gender": player.get("gender"),
+            "deceased": player.get("deceased"),
+            "dateOfBirthTimestamp": player.get("dateOfBirthTimestamp"),
+            "contractUntilTimestamp": player.get("contractUntilTimestamp"),
+            "country": _clean_country(country) if country else None,
+            "proposedMarketValue": proposed_market_value,
+        }
+
+    return {
+        "id": raw.get("id"),
+        "text": raw.get("text"),
+        "timestamp": raw.get("time"),
+        "type": raw.get("type"),
+        "periodName": raw.get("periodName"),
+        "isHome": raw.get("isHome"),
+        "player": cleaned_player,
+    }
 
 
 def _clean_status(raw: dict | None) -> dict | None:
@@ -237,7 +270,15 @@ async def get_live_matches(
     Returns a list of ``Match`` summaries. Use the match ID to
     drill into details, lineups, statistics, etc.
     """
-    return await _svc(request).get_live_matches(sport=sport_slug)
+    matches = await _svc(request).get_live_matches(sport=sport_slug)
+    
+    sport_dict = {
+        "id": 1 if sport_slug.lower() == "football" else 2,
+        "name": sport_slug.capitalize(),
+        "slug": sport_slug.lower()
+    }
+
+    return [_transform_match(m, sport_dict) for m in matches]
 
 
 @router.get(
@@ -304,60 +345,23 @@ def _enrich_match_details(raw: dict | None) -> dict | None:
     if not event or not isinstance(event, dict):
         return raw
 
-    # Extract sport and put it at root
+    sport_dict = {}
     t = event.get("tournament")
     if t and isinstance(t, dict):
         cat = t.get("category")
         if cat and isinstance(cat, dict):
             sport = cat.get("sport")
-            if sport:
-                event["sport"] = sport
-            
-            alpha2 = cat.get("alpha2")
-            img, proxy = _country_img(alpha2)
-            cat["imagePath"] = img
-            cat["proxyImagePath"] = proxy
-        
-        # Extract uniqueTournament and put it at root
-        ut = t.pop("uniqueTournament", None)
-        if ut and isinstance(ut, dict):
-            ut_id = ut.get("id")
-            if ut_id:
-                img = f"{IMG_BASE}/unique-tournament/{ut_id}/image"
-                ut["imagePath"] = img
-                ut["proxyImagePath"] = f"{PROXY_BASE}?imagePath={img}"
-            
-            ut_cat = ut.get("category")
-            if ut_cat and isinstance(ut_cat, dict):
-                alpha2 = ut_cat.get("alpha2")
-                img, proxy = _country_img(alpha2)
-                ut_cat["imagePath"] = img
-                ut_cat["proxyImagePath"] = proxy
-            
-            event["uniqueTournament"] = ut
+            if sport and isinstance(sport, dict):
+                sport_dict = sport
 
-    # Clean status to match the format
-    if "status" in event:
-        event["status"] = _clean_status(event["status"])
+    transformed = _transform_match(event, sport_dict)
+    
+    # Restore any extra fields from the original event that aren't part of the base transform
+    for k, v in event.items():
+        if k not in transformed and k not in ("startTimestamp", "roundInfo"):
+            transformed[k] = v
 
-    # Clean teams
-    for team_key in ("homeTeam", "awayTeam"):
-        team = event.get(team_key)
-        if team and isinstance(team, dict):
-            t_id = team.get("id")
-            if t_id:
-                img = f"{IMG_BASE}/team/{t_id}/image"
-                team["imagePath"] = img
-                team["proxyImagePath"] = f"{PROXY_BASE}?imagePath={img}"
-            
-            country = team.get("country")
-            if country and isinstance(country, dict):
-                alpha2 = country.get("alpha2")
-                img, proxy = _country_img(alpha2)
-                country["imagePath"] = img
-                country["proxyImagePath"] = proxy
-
-    return event
+    return transformed
 
 
 @router.get(
