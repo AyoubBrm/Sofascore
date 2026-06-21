@@ -7,12 +7,26 @@ FastAPI lifespan and shared across all requests.
 
 Uses ``curl_cffi`` to impersonate a real Chrome browser at the TLS level,
 which is required to bypass SofaScore's anti-bot fingerprinting.
+
+Anti-bot bypass strategy
+------------------------
+1. **Session warmup** — visit the SofaScore homepage first to collect
+   cookies (cf_clearance, session tokens) before hitting the API.
+2. **Full browser headers** — includes ``Sec-Fetch-*`` headers that
+   modern WAFs validate.
+3. **Randomised delays** — human-like jitter between requests.
+4. **Session rotation** — periodically recreate the session to avoid
+   long-lived fingerprint tracking.
+5. **Retry with backoff** — exponential backoff with session reset on
+   persistent failures.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import random
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -24,17 +38,53 @@ logger = logging.getLogger(__name__)
 
 # ── Constants ───────────────────────────────────────────────────────────────
 
-_DEFAULT_HEADERS = {
+# Full set of headers that Chrome sends when navigating to a page.
+# These MUST include the Sec-Fetch-* family or SofaScore's WAF will 403.
+_BROWSER_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+              "image/avif,image/webp,image/apng,*/*;q=0.8,"
+              "application/signed-exchange;v=b3;q=0.7",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Sec-Ch-Ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+# Headers sent for XHR/fetch API calls (after the initial page load).
+_API_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Accept-Encoding": "gzip, deflate, br",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
     "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
     "Referer": "https://www.sofascore.com/",
     "Origin": "https://www.sofascore.com",
+    "Sec-Ch-Ua": '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
+    "X-Requested-With": "XMLHttpRequest",
 }
 
 _MAX_RETRIES = 3
 _TIMEOUT = 30
+
+# Rotate the session after this many requests to avoid fingerprint tracking
+_SESSION_MAX_REQUESTS = 50
+
+# Min/max random delay (seconds) between API calls
+_DELAY_MIN = 0.05
+_DELAY_MAX = 0.15
 
 
 class SofaScoreService:
@@ -42,9 +92,9 @@ class SofaScoreService:
     Async HTTP client for the SofaScore API.
 
     Uses ``curl_cffi.AsyncSession`` with Chrome TLS impersonation to
-    bypass SofaScore's anti-bot fingerprinting. Falls back to standard
-    ``httpx`` error types so that the global FastAPI exception handlers
-    continue to work.
+    bypass SofaScore's anti-bot fingerprinting.  The session is warmed
+    up by visiting the SofaScore main page first, which collects
+    cookies that subsequent API requests carry automatically.
 
     Parameters
     ----------
@@ -63,6 +113,9 @@ class SofaScoreService:
         self._base_url: str = (base_url or settings.SOFASCORE_BASE_URL).rstrip("/")
         self._proxy: Optional[str] = proxy or settings.HTTP_PROXY or None
         self._session: Optional[AsyncSession] = None
+        self._request_count: int = 0
+        self._session_created_at: float = 0.0
+        self._warmed_up: bool = False
 
         if self._proxy:
             logger.info("SofaScoreService configured with proxy: %s", self._proxy)
@@ -71,28 +124,84 @@ class SofaScoreService:
 
     # ── Lifecycle ───────────────────────────────────────────────────────
 
-    async def _ensure_session(self) -> AsyncSession:
-        """Lazily create the async session (must be called inside event loop)."""
-        if self._session is None:
-            kwargs: Dict[str, Any] = {
-                "impersonate": "chrome",
-                "headers": _DEFAULT_HEADERS,
-                "timeout": _TIMEOUT,
+    async def _create_session(self) -> AsyncSession:
+        """Create a fresh curl_cffi AsyncSession with Chrome impersonation."""
+        kwargs: Dict[str, Any] = {
+            "impersonate": "chrome",
+            "headers": _BROWSER_HEADERS,
+            "timeout": _TIMEOUT,
+        }
+        if self._proxy:
+            kwargs["proxies"] = {
+                "http": self._proxy,
+                "https": self._proxy,
             }
-            if self._proxy:
-                kwargs["proxies"] = {
-                    "http": self._proxy,
-                    "https": self._proxy,
-                }
-            self._session = AsyncSession(**kwargs)
-            logger.info("curl_cffi AsyncSession created (impersonate=chrome)")
+        session = AsyncSession(**kwargs)
+        self._session_created_at = time.monotonic()
+        self._request_count = 0
+        self._warmed_up = False
+        logger.info("curl_cffi AsyncSession created (impersonate=chrome)")
+        return session
+
+    async def _ensure_session(self) -> AsyncSession:
+        """Lazily create and warm up the session (must be inside event loop)."""
+        if self._session is None:
+            self._session = await self._create_session()
+
+        # Rotate if we've made too many requests on this session
+        if self._request_count >= _SESSION_MAX_REQUESTS:
+            logger.info(
+                "Rotating session after %d requests", self._request_count
+            )
+            await self._rotate_session()
+
         return self._session
+
+    async def _warmup(self, session: AsyncSession) -> None:
+        """
+        Visit the SofaScore homepage to collect cookies and session tokens.
+
+        This mimics a real user opening the website before making API calls.
+        The cookies (e.g. cf_clearance, __cf_bm) are stored in the session
+        and automatically sent with subsequent API requests.
+        """
+        if self._warmed_up:
+            return
+
+        try:
+            logger.info("Warming up session — visiting sofascore.com …")
+            resp = await session.get(
+                "https://www.sofascore.com/",
+                headers=_BROWSER_HEADERS,
+            )
+            logger.info(
+                "Warmup response: %d, cookies: %s",
+                resp.status_code,
+                list(session.cookies.keys()) if hasattr(session, 'cookies') and session.cookies else "none",
+            )
+            # Brief pause after warmup
+            await asyncio.sleep(random.uniform(0.3, 0.6))
+            self._warmed_up = True
+        except Exception as exc:
+            logger.warning("Session warmup failed (non-fatal): %s", exc)
+            # Still mark as warmed up so we don't keep retrying
+            self._warmed_up = True
+
+    async def _rotate_session(self) -> None:
+        """Close the current session and create a fresh one."""
+        if self._session is not None:
+            try:
+                await self._session.close()
+            except Exception:
+                pass
+        self._session = await self._create_session()
 
     async def close(self) -> None:
         """Gracefully close the underlying HTTP session."""
         if self._session is not None:
             await self._session.close()
             self._session = None
+            self._warmed_up = False
             logger.info("SofaScoreService HTTP session closed")
 
     # ── Generic request helper ──────────────────────────────────────────
@@ -112,18 +221,44 @@ class SofaScoreService:
             On network-level failures (timeout, DNS, etc.).
         """
         session = await self._ensure_session()
+
+        # Warm up session on first request (collects cookies)
+        await self._warmup(session)
+
         url = f"{self._base_url}{path}"
+
+        # Human-like delay between requests
+        delay = random.uniform(_DELAY_MIN, _DELAY_MAX)
+        await asyncio.sleep(delay)
 
         last_exc: Optional[Exception] = None
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
-                response = await session.get(url, params=params or None)
+                response = await session.get(
+                    url,
+                    params=params or None,
+                    headers=_API_HEADERS,
+                )
 
                 if response.status_code >= 400:
                     logger.warning(
                         "Upstream %s → %d (attempt %d/%d)",
                         path, response.status_code, attempt, _MAX_RETRIES,
                     )
+
+                    # On 403, rotate the session before retrying —
+                    # the current session's fingerprint is burned.
+                    if response.status_code == 403 and attempt < _MAX_RETRIES:
+                        logger.info(
+                            "Got 403 — rotating session before retry %d",
+                            attempt + 1,
+                        )
+                        await self._rotate_session()
+                        session = self._session
+                        await self._warmup(session)
+                        await asyncio.sleep(random.uniform(2.0, 5.0))
+                        continue
+
                     # Convert to httpx error for the global handler
                     mock_request = httpx.Request("GET", url)
                     mock_response = httpx.Response(
@@ -136,12 +271,13 @@ class SofaScoreService:
                         request=mock_request,
                         response=mock_response,
                     )
-                    
+
                     if response.status_code < 500 or attempt == _MAX_RETRIES:
                         raise error
                     else:
                         raise Exception(f"Upstream {response.status_code} error")
 
+                self._request_count += 1
                 return response.json()
 
             except httpx.HTTPStatusError:
@@ -154,11 +290,17 @@ class SofaScoreService:
                     path, attempt, _MAX_RETRIES, exc,
                 )
                 if attempt < _MAX_RETRIES:
-                    await asyncio.sleep(1.0 * attempt)
+                    backoff = (2 ** attempt) + random.uniform(0, 1)
+                    logger.info("Backing off %.1fs before retry …", backoff)
+                    await asyncio.sleep(backoff)
+                    # On network errors, rotate the session
+                    await self._rotate_session()
+                    session = self._session
+                    await self._warmup(session)
 
-        # All retries exhausted on network errors — reset session to clear DNS issues
+        # All retries exhausted on network errors — reset session
         await self.close()
-        
+
         raise httpx.HTTPError(
             f"Failed after {_MAX_RETRIES} retries: {last_exc}"
         )
