@@ -163,3 +163,35 @@ class TransferHistory(SofaScoreBase):
     """Full transfer history for a player."""
 
     id: Optional[int] = Field(default=None, description="Transfer history identifier")
+
+
+# ── Per-90 Analytics Schemas ────────────────────────────────────────────────
+
+
+class Per90Metrics(BaseModel):
+    """A single season's worth of per-90-minute normalised performance metrics."""
+
+    tournament: str = Field(..., description="Tournament name")
+    year: str = Field(..., description="Season year")
+    team: str = Field(..., description="Team name")
+    appearances: int = Field(default=0, description="Total appearances")
+    total_minutes: int = Field(default=0, description="Total minutes played")
+    rating: float = Field(default=0.0, description="Average match rating")
+    goals_per_90: float = Field(default=0.0, description="Goals per 90 minutes")
+    assists_per_90: float = Field(default=0.0, description="Assists per 90 minutes")
+    expected_goals_per_90: float = Field(default=0.0, description="Expected goals (xG) per 90 minutes")
+    expected_assists_per_90: float = Field(default=0.0, description="Expected assists (xA) per 90 minutes")
+    shots_per_90: float = Field(default=0.0, description="Total shots per 90 minutes")
+    shots_on_target_per_90: float = Field(default=0.0, description="Shots on target per 90 minutes")
+    key_passes_per_90: float = Field(default=0.0, description="Key passes per 90 minutes")
+    successful_dribbles_per_90: float = Field(default=0.0, description="Successful dribbles per 90 minutes")
+    tackles_per_90: float = Field(default=0.0, description="Tackles per 90 minutes")
+    interceptions_per_90: float = Field(default=0.0, description="Interceptions per 90 minutes")
+
+
+class PerformanceResponse(BaseModel):
+    """Aggregated per-90 performance analytics across all extracted seasons."""
+
+    player_id: str = Field(..., description="The Sofascore player identifier")
+    total_seasons_extracted: int = Field(default=0, description="Number of seasons with data")
+    analytics: List[Per90Metrics] = Field(default_factory=list, description="Per-season normalised metrics")

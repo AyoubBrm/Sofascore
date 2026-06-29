@@ -355,10 +355,15 @@ class SofaScoreService:
     async def get_matches_by_date(self, date: str, sport: str = "football") -> List[Dict[str, Any]]:
         """Fetch matches scheduled for a specific ISO date (YYYY-MM-DD)."""
         sport_slug = sport.lower().replace(" ", "-")
-        data = await self._get(
-            f"/api/v1/sport/{sport_slug}/scheduled-events/{date}"
-        )
-        return data if isinstance(data, list) else data.get("events", [data])
+        try:
+            data = await self._get(
+                f"/api/v1/sport/{sport_slug}/scheduled-events/{date}"
+            )
+            return data if isinstance(data, list) else data.get("events", [data])
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return []
+            raise
 
     async def get_match_comments(self, match_id: int) -> List[Dict[str, Any]]:
         """Fetch editorial comments for a match."""
@@ -412,4 +417,9 @@ class SofaScoreService:
     ) -> Dict[str, Any]:
         """Fetch the complete transfer history for a player."""
         data = await self._get(f"/api/v1/player/{player_id}/transfer-history")
+        return data if isinstance(data, dict) else data
+
+    async def get_player_statistics(self, player_id: int) -> Dict[str, Any]:
+        """Fetch historical season statistics for a player."""
+        data = await self._get(f"/api/v1/player/{player_id}/statistics")
         return data if isinstance(data, dict) else data
