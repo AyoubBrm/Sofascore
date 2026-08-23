@@ -76,6 +76,11 @@ Set `HTTP_PROXY` in your `.env` to route all upstream requests through a proxy:
 HTTP_PROXY=http://user:pass@proxy.example.com:8080
 ```
 
+If `HTTP_PROXY` is empty or unset, upstream requests are made directly. The
+service deliberately ignores ambient `HTTP_PROXY`, `HTTPS_PROXY`, and
+`ALL_PROXY` variables unless `HTTP_PROXY` is explicitly configured, preventing
+unexpected proxy authentication failures in container and CI environments.
+
 Leave it empty for direct connections.
 
 ## Environment Variables

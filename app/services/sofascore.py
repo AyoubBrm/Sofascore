@@ -130,12 +130,19 @@ class SofaScoreService:
             "impersonate": "chrome",
             "headers": _BROWSER_HEADERS,
             "timeout": _TIMEOUT,
+            # Do not let libcurl silently pick up HTTP(S)_PROXY/ALL_PROXY
+            # from the container environment.  Those variables are often
+            # injected by Docker/CI and can point at an authenticated proxy
+            # that this service is not allowed to use (HTTP 407).  Proxy
+            # routing is controlled explicitly by the application setting
+            # below.
+            "trust_env": False,
         }
         if self._proxy:
-            kwargs["proxies"] = {
-                "http": self._proxy,
-                "https": self._proxy,
-            }
+            # curl_cffi supports the singular `proxy` argument for one
+            # proxy used for both HTTP and HTTPS.  Keep the configured value
+            # explicit so it is not overridden by environment discovery.
+            kwargs["proxy"] = self._proxy
         session = AsyncSession(**kwargs)
         self._session_created_at = time.monotonic()
         self._request_count = 0
